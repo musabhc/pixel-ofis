@@ -29,6 +29,9 @@ kullandıkları araca göre ofisteki istasyonlara yürür: kitaplık (okuma/aram
   işin bütün çıktısı gelir: çalışırken canlı yenilenir, uzun çıktı sayfa sayfa geriye
   okunur, "Ofise dön" ile geri dönülür. "İşi durdur" iki kez onay ister; başka bir sohbetin
   işi, o sohbete iletilen istekle birkaç saniye içinde durdurulur.
+- **Ekip sohbeti:** ofisin yanındaki sekmede alt ajanların (Kaşif, Usta…) konuşması bir
+  mesajlaşma uygulaması gibi okunur: şefin verdiği görevler, ajanın yanıtları ve arka arkaya
+  yaptığı araç çağrılarının özeti sırayla görünür. Her ajanın balonu kendi renginde olur.
 - **Göstergeler:** 5 saatlik ve 7 günlük kullanım limiti, bağlam doluluğu, prompt önbelleği
   (kafedeki kahve önbellek sıcakken tüter, soğuyunca söner), maliyet.
 

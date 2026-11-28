@@ -1,7 +1,9 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, SessionContextUsage, SessionCost, SessionRateLimit, Timer } from 'claude-code'
 
-import type { BoardInfo, Chronicle, Finding, Job, JobKind, JobStatus, JobView, LimitReading, Live, Peer, SharedJob, Station, Team, Usage, Worker } from '../types'
+import type { BoardInfo, ChatMember, ChatView, Chronicle, Finding, Job, JobKind, JobStatus, JobView, LimitReading, Live, Peer, SharedJob, Station, Team, Usage, Worker } from '../types'
+import { feedChat, newFeed, timeline, toolsLine } from './chat'
+import type { ChatFeed } from './chat'
 import {
   boardNote,
   clipDiff,
@@ -83,6 +85,12 @@ const jobs = atom({ plugin: 'pixel-ofis', key: 'jobs' } as const, [], { shape: '
 // The office, or one job's output in its place.
 const OFFICE_VIEW: JobView = { key: null, page: 0, confirm: 0 }
 const jobView = atom({ plugin: 'pixel-ofis', key: 'jobView' } as const, OFFICE_VIEW, { shape: 'job-view-1' })
+// The office or the group chat; the chat's messages seen so far, and how many of the latest it shows.
+const CHAT_PAGE = 60
+const CHAT_START: ChatView = { tab: 'office', limit: CHAT_PAGE, seen: 0 }
+const chatView = atom({ plugin: 'pixel-ofis', key: 'chatView' } as const, CHAT_START, { shape: 'chat-view-1' })
+// The subagents the group chat has seen work: kept when the workers list drops them.
+const chatCrew = atom({ plugin: 'pixel-ofis', key: 'chatCrew' } as const, [] as ChatMember[], { shape: 'chat-crew-1' })
 
 // Kept across sessions in the plugin's store.
 const STORE_TTL = 'cacheTtlMs'
@@ -116,6 +124,16 @@ const MESSAGE_TOOL = 'mcp__pixel-ofis__ofis_mesaj'
 
 const TEAM_COLORS = ['#4fd1ff', '#ff7ab6', '#9dff6a', '#ffb347', '#c39bff', '#ff6b6b']
 const SELF_COLOR = '#ffd700'
+
+// The group chat: a message's text shown in full up to these lengths (the report longer).
+const CHAT_CLIP = 1500
+const CHAT_REPORT_CLIP = 6000
+// One read of a transcript's new bytes at most this long: an engine read copies at most 4 MiB.
+const CHAT_CATCH_UP_BYTES = 4 * 1024 * 1024
+// While the office is shown, the group chat is read every this many ticks (15 s).
+const CHAT_IDLE_EVERY = 5
+// An agent's bubble border, by its order of first appearance in the chat.
+const CHAT_COLORS = ['suggestion', 'success', 'warning', 'merged', 'claude', 'permission', 'planMode', 'autoAccept']
 
 type Snapshot = BoardInfo & {
   sessionId: string
@@ -163,6 +181,8 @@ const notedAt = new Map<string, number>()
 const briefs = new Map<string, { type: string; description: string; prompt: string }>()
 // Agent calls held back once for another chat's report: the finding and the brief.
 const heldAgents = new Set<string>()
+// Each subagent's transcript as the group chat has read it so far, by agent id.
+const chatFeeds = new Map<string, ChatFeed>()
 // When the main loop's current turn started, and how full the context was then.
 let turnStartedAt = 0
 let contextAtStart: number | null = null
@@ -447,6 +467,9 @@ async function tick($: EngineInterface): Promise<void> {
     link.transcript = null
     link.searched = false
     link.tasksDir = null
+    chatFeeds.clear()
+    await update($, chatCrew, () => [])
+    await update($, chatView, view => ({ ...view, seen: 0 }))
     await update($, live, held => ({ ...held, slot: null }))
   }
   // This chat's jobs first: what the slot written below says of them.
@@ -491,6 +514,11 @@ async function tick($: EngineInterface): Promise<void> {
     const liveIds = new Set([link.sessionId, ...peers.map(peer => peer.sessionId)])
     const past = await readHistory($, now, liveIds)
     if (JSON.stringify(past) !== JSON.stringify(await read($, history))) await update($, history, () => past)
+  }
+  // The group chat's new messages: every tick while the chat is shown, else every few ticks
+  // (the unread count moves slowly enough). Opening the chat reads it at once.
+  if ((await read($, chatView)).tab === 'chat' || link.ticks % CHAT_IDLE_EVERY === 0) {
+    await refreshChat($).catch((error: unknown) => $.ui.log(`Ekip sohbeti okunamadı: ${errorText(error)}`))
   }
   // Waiting minutes, the cache's clock and the limits' countdowns move with time alone;
   // a running job's output, every tick while the pane shows it.
@@ -804,6 +832,195 @@ async function openJob($: EngineInterface, job: SharedJob): Promise<void> {
 async function backToOffice($: EngineInterface): Promise<void> {
   await update($, jobView, () => OFFICE_VIEW)
   await $.ui.scroll({ to: 'start', in: PANE }).catch(() => undefined)
+}
+
+// ---- The group chat: the subagents' transcripts read as messages ---------------------
+
+// The members as the workers list had them: each subagent it shows is taken as it is now,
+// the others keep what they last had. Nobody is dropped: the list forgets finished helpers.
+function crewUpdated(remembered: ChatMember[], live: Worker[]): ChatMember[] {
+  const members = new Map(remembered.map(member => [member.id, member]))
+  for (const worker of live) {
+    if (worker.id === 'main') continue
+    members.set(worker.id, { id: worker.id, name: worker.name, role: worker.role, status: worker.status })
+  }
+
+  return [...members.values()]
+}
+
+// What the chat shows of each member now: a member the workers list still has takes its
+// status from there; one still marked working that left the list has finished.
+function chatMembersNow(remembered: ChatMember[], live: Worker[]): ChatMember[] {
+  return remembered.map(member => {
+    const present = live.find(worker => worker.id === member.id)
+    if (present) return { ...member, status: present.status }
+
+    return member.status === 'working' ? { ...member, status: 'done' } : member
+  })
+}
+
+// Writes the workers list's subagents into the chat's members, before the list forgets any.
+async function rememberCrew($: EngineInterface): Promise<void> {
+  const before = await read($, chatCrew)
+  const after = crewUpdated(before, await read($, workers))
+  if (JSON.stringify(after) !== JSON.stringify(before)) await update($, chatCrew, () => after)
+}
+
+// Every subagent's transcript read from where the last read stopped, its new bytes only.
+// A file that shrank was replaced, so it is read again from its start.
+async function refreshChat($: EngineInterface): Promise<void> {
+  await rememberCrew($)
+  const transcript = await findTranscript($)
+  if (!transcript) return
+  const dir = `${transcript.replace(/\.jsonl$/, '')}/subagents`
+  let changed = false
+  for (const entry of await $.fs.list(dir).catch(() => [])) {
+    const match = /^agent-(.+)\.jsonl$/.exec(entry.name)
+    if (!match || entry.kind !== 'file') continue
+    const agentId = match[1] ?? ''
+    const path = `${dir}/${entry.name}`
+    const stat = await $.fs.stat(path).catch(() => null)
+    if (!stat) continue
+    const before = chatFeeds.get(agentId)
+    let feed = before ?? newFeed(agentId)
+    if (stat.size < feed.offset) feed = newFeed(agentId)
+    // A long gap is read from its tail only; the line it cuts is skipped by the parser.
+    const start = Math.max(feed.offset, stat.size - CHAT_CATCH_UP_BYTES)
+    const length = stat.size - start
+    if (length > 0) {
+      const text = await $.fs.read(path, { offset: start, length }).catch((error: unknown) => {
+        $.ui.log(`Sohbet dosyası okunamadı: ${errorText(error)}`)
+
+        return null
+      })
+      if (typeof text !== 'string') continue
+      feed = feedChat(start > feed.offset ? { ...feed, offset: start, carry: '' } : feed, text, length)
+    }
+    if (feed !== before) {
+      chatFeeds.set(agentId, feed)
+      changed = true
+    }
+  }
+  if (!changed) return
+  if ((await read($, chatView)).tab === 'chat') {
+    const total = timeline([...chatFeeds.values()]).length
+    await update($, chatView, view => ({ ...view, seen: total }))
+    await $.ui.scroll({ to: 'end', in: PANE }).catch(() => undefined)
+  }
+  $.ui.invalidate('ui.render')
+}
+
+// Shows the office or the group chat; the chat's messages count as seen once it is shown.
+async function showTab($: EngineInterface, tab: ChatView['tab']): Promise<void> {
+  // The chat shows the latest at once, before its messages count as seen.
+  if (tab === 'chat') await refreshChat($).catch((error: unknown) => $.ui.log(`Ekip sohbeti okunamadı: ${errorText(error)}`))
+  const total = timeline([...chatFeeds.values()]).length
+  await update($, chatView, view => ({ ...view, tab, seen: tab === 'chat' ? total : view.seen }))
+  await $.ui.scroll({ to: tab === 'chat' ? 'end' : 'start', in: PANE }).catch(() => undefined)
+}
+
+// Clips a message for its bubble; line breaks stay, since the bubble draws Markdown.
+const cut = (text: string, max: number): string => (text.length > max ? `${text.slice(0, max - 1)}…` : text)
+
+// " · HH:MM" in local time; nothing for a message whose time is unknown.
+const when = (at: number): string => {
+  if (at === 0) return ''
+  const date = new Date(at)
+  const pad = (value: number): string => String(value).padStart(2, '0')
+
+  return ` · ${pad(date.getHours())}:${pad(date.getMinutes())}`
+}
+
+// The group chat as a messenger draws it: the manager's tasks to the right, each agent's
+// texts to the left, its final report marked, its tool runs as a line between.
+function chatElements(
+  table: ReturnType<EngineInterface['ui']['resolve']>,
+  $: EngineInterface,
+  members: ChatMember[],
+  feeds: ChatFeed[],
+  view: ChatView,
+) {
+  const { Box, Text, Button, Markdown } = table
+  const all = timeline(feeds)
+  const order: string[] = []
+  for (const entry of all) if (!order.includes(entry.agentId)) order.push(entry.agentId)
+  const named = (id: string): ChatMember | undefined => members.find(member => member.id === id)
+  const nameOf = (id: string): string => named(id)?.name ?? 'Yardımcı'
+  const colorOf = (id: string): string => CHAT_COLORS[order.indexOf(id) % CHAT_COLORS.length] ?? 'text'
+  // Each agent's last text: its report, once its work is over.
+  const lastText = new Map<string, number>()
+  all.forEach((entry, index) => {
+    if (entry.kind === 'text') lastText.set(entry.agentId, index)
+  })
+  const messages = all.filter(entry => entry.kind !== 'tools').length
+  const first = Math.max(0, all.length - view.limit)
+  const shown = all.slice(first)
+
+  return (
+    <Box flexDirection="column" gap={1}>
+      <Text bold wrap="wrap">
+        Ekip sohbeti · {order.length} ajan · {messages} mesaj
+      </Text>
+      {all.length === 0 && (
+        <Text dimColor wrap="wrap">
+          Henüz alt ajan çalışmadı. Müdür bir işi dağıttığında konuşmalar burada akar.
+        </Text>
+      )}
+      {first > 0 && (
+        <Box flexDirection="row" flexWrap="wrap" gap={1}>
+          <Button
+            key="sohbet-eski"
+            onPress={() => void update($, chatView, held => ({ ...held, limit: held.limit + CHAT_PAGE }))}
+          >
+            ↑ Daha eski mesajlar ({first})
+          </Button>
+        </Box>
+      )}
+      {shown.map((entry, offset) => {
+        const index = first + offset
+        const key = `${entry.agentId}-${index}`
+        if (entry.kind === 'tools') {
+          return (
+            <Box key={key} alignSelf="center">
+              <Text dimColor wrap="wrap">
+                · {nameOf(entry.agentId)}: {toolsLine(entry.counts)} ·
+              </Text>
+            </Box>
+          )
+        }
+        if (entry.kind === 'task') {
+          return (
+            <Box key={key} flexDirection="column" alignSelf="flex-end" borderStyle="round" borderColor="ide" paddingX={1}>
+              <Text bold wrap="wrap">
+                Müdür → {nameOf(entry.agentId)}
+                <Text dimColor>{when(entry.at)}</Text>
+              </Text>
+              <Markdown text={cut(entry.text, CHAT_CLIP)} />
+            </Box>
+          )
+        }
+        const member = named(entry.agentId)
+        const finished = member?.status === 'done' || member?.status === 'error'
+        const report = finished && lastText.get(entry.agentId) === index
+        const color = report ? (member?.status === 'error' ? 'error' : 'success') : colorOf(entry.agentId)
+        return (
+          <Box key={key} flexDirection="column" alignSelf="flex-start" borderStyle="round" borderColor={color} paddingX={1}>
+            <Text bold color={color} wrap="wrap">
+              {report ? (member?.status === 'error' ? `⚠ ${nameOf(entry.agentId)} · hata` : `📋 ${nameOf(entry.agentId)} · rapor`) : nameOf(entry.agentId)}
+              {!report && member?.role && <Text dimColor> · {member.role}</Text>}
+              <Text dimColor>{when(entry.at)}</Text>
+            </Text>
+            <Markdown text={cut(entry.text, report ? CHAT_REPORT_CLIP : CHAT_CLIP)} />
+          </Box>
+        )
+      })}
+      {all.length > 0 && (
+        <Button key="sohbet-sona" dimColor onPress={() => void $.ui.scroll({ to: 'end', in: PANE }).catch(() => undefined)}>
+          Sona git ↓
+        </Button>
+      )}
+    </Box>
+  )
 }
 
 // ---- A newer version on disk ---------------------------------------------------------
@@ -1155,6 +1372,8 @@ export const register: Register = on => {
       turnStartedAt = at
       contextAtStart = (await read($, usage))?.contextTokens ?? null
       await update($, activeAt, () => at)
+      // The helpers about to be dropped keep their names and reports in the group chat.
+      await rememberCrew($)
       await update($, workers, list =>
         list
           .filter(worker => worker.id === 'main' || worker.status === 'working')
@@ -1324,6 +1543,7 @@ export const register: Register = on => {
     const table = $.ui.resolve(e)
     const { Box, Text, Button, Code } = table
     const view = await read($, jobView)
+    const shownChat = await read($, chatView)
     const shared = await allJobs($)
 
     if (view.key) {
@@ -1450,6 +1670,28 @@ export const register: Register = on => {
       )
     }
 
+    // The tab bar: the office or the group chat; the chat's unread count is shown on the office tab.
+    const feeds = [...chatFeeds.values()]
+    const unread = shownChat.tab === 'office' ? Math.max(0, timeline(feeds).length - shownChat.seen) : 0
+    const tabs = (
+      <Box flexDirection="row" flexWrap="wrap" gap={1}>
+        <Button key="sekme-ofis" variant={shownChat.tab === 'office' ? 'primary' : 'secondary'} onPress={() => void showTab($, 'office')}>
+          🏢 Ofis
+        </Button>
+        <Button key="sekme-sohbet" variant={shownChat.tab === 'chat' ? 'primary' : 'secondary'} onPress={() => void showTab($, 'chat')}>
+          {unread > 0 ? `💬 Ekip sohbeti (${unread})` : '💬 Ekip sohbeti'}
+        </Button>
+      </Box>
+    )
+    if (shownChat.tab === 'chat') {
+      return (
+        <Box flexDirection="column" gap={1}>
+          {tabs}
+          {chatElements(table, $, chatMembersNow(await read($, chatCrew), await read($, workers)), feeds, shownChat)}
+        </Box>
+      )
+    }
+
     // The terminal has no Svg: it gets the office as text.
     // The surface decides, not `in`: a table answers for names it lacks too.
     const Svg = e.surface !== 'terminal' && 'Svg' in table ? table.Svg : undefined
@@ -1466,6 +1708,7 @@ export const register: Register = on => {
 
     return (
       <Box flexDirection="column" gap={1}>
+        {tabs}
         {Svg ? (
           <Svg source={officeSvg(teams, meters, now, gauge)} alt={officeAlt(teams, meters, gauge)} />
         ) : (

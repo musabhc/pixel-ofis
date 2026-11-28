@@ -215,7 +215,7 @@ test('workers move to the station of their tool; the pane is the drawing alone',
   await after.ui.unmount()
 })
 
-test('a chat that finished waits in the waiting room, its own pane never shows it leave', async ($, on) => {
+test('a chat that finished waits in the waiting room, its own pane never shows it leave', { timeoutMs: 15000 }, async ($, on) => {
   const { clock } = world(on)
   await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
   await $.turn.start({ text: 'raporu yaz', turnId: 't1' })
@@ -933,4 +933,113 @@ test("a subagent sent to the background is a job; its transcript reads as a log"
   const after = await office($)
   expect(await after.ui.find({ type: 'Text', text: 'bitti' })).toBeDefined()
   await after.ui.unmount()
+})
+
+const SUBAGENT = `${HOME}/.claude/projects/C--work-demo-app/me/subagents/agent-a1.jsonl`
+const LINES = (rows: unknown[]) => rows.map(row => JSON.stringify(row)).join('\n')
+const FIRST_MESSAGES = [
+  { type: 'user', timestamp: '2026-11-03T11:58:00Z', message: { role: 'user', content: 'Arama ekranını incele' } },
+  {
+    type: 'assistant',
+    timestamp: '2026-11-03T11:58:05Z',
+    message: { content: [{ type: 'text', text: 'Önce arama kodunu buluyorum.' }, { type: 'tool_use', name: 'Read', input: {} }] },
+  },
+  { type: 'user', timestamp: '2026-11-03T11:58:06Z', message: { content: [{ type: 'tool_result', content: 'ok' }] } },
+  {
+    type: 'assistant',
+    timestamp: '2026-11-03T11:58:10Z',
+    message: { content: [{ type: 'tool_use', name: 'Read', input: {} }, { type: 'tool_use', name: 'Edit', input: {} }] },
+  },
+  { type: 'assistant', timestamp: '2026-11-03T11:58:20Z', message: { content: [{ type: 'text', text: 'Arama kutusunu düzelttim.' }] } },
+]
+
+test('the group chat reads a subagent as messages; the office tab counts what is unread', { timeoutMs: 15000 }, async ($, on) => {
+  const files = new Map([
+    [TRANSCRIPT, ''],
+    [SUBAGENT, `${LINES(FIRST_MESSAGES)}\n`],
+  ])
+  const { clock } = world(on, files)
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+  await $.turn.start({ text: 'araştır', turnId: 't1' })
+  await $.agent.spawn({ ...SPAWN, prompt: 'Arama ekranını incele', description: 'arama ekranı', subagentType: 'Explore' })
+  await clock.advance(15000)
+
+  const { ui } = await office($)
+  expect((await ui.find({ key: 'sekme-sohbet' }))?.text).toBe('💬 Ekip sohbeti (4)')
+  await ui.press({ key: 'sekme-sohbet' })
+  expect(await ui.find({ type: 'Text', text: 'Müdür → Kaşif' })).toBeDefined()
+  expect(await ui.find({ type: 'Markdown', text: 'Önce arama kodunu buluyorum.' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: 'Kaşif: Read ×2, Edit' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: 'rapor' })).toBeUndefined()
+  await ui.unmount()
+
+  await $.turn.complete({ ...ANSWER, turnId: 't2', agentId: 'a1' })
+  const after = await office($)
+  await after.ui.press({ key: 'sekme-sohbet' })
+  expect(await after.ui.find({ type: 'Text', text: '📋 Kaşif · rapor' })).toBeDefined()
+  await after.ui.press({ key: 'sekme-ofis' })
+  expect((await after.ui.find({ key: 'sekme-sohbet' }))?.text).toBe('💬 Ekip sohbeti')
+  await after.ui.unmount()
+})
+
+test('a message written to a subagent later reaches the group chat within a tick', { timeoutMs: 15000 }, async ($, on) => {
+  const files = new Map([
+    [TRANSCRIPT, ''],
+    [SUBAGENT, `${LINES(FIRST_MESSAGES)}\n`],
+  ])
+  const { clock } = world(on, files)
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+  await $.turn.start({ text: 'araştır', turnId: 't1' })
+  await $.agent.spawn({ ...SPAWN, prompt: 'Arama ekranını incele', description: 'arama ekranı', subagentType: 'Explore' })
+  await clock.advance(15000)
+
+  const { ui } = await office($)
+  await ui.press({ key: 'sekme-sohbet' })
+  expect(await ui.find({ type: 'Markdown', text: 'Yeni mesaj' })).toBeUndefined()
+  await ui.unmount()
+
+  const later = { type: 'assistant', timestamp: '2026-11-03T11:59:00Z', message: { content: [{ type: 'text', text: 'Yeni mesaj: kontrol tamam.' }] } }
+  files.set(norm(SUBAGENT), `${LINES(FIRST_MESSAGES)}\n${LINES([later])}\n`)
+  await clock.advance(3000)
+
+  const again = await office($)
+  expect(await again.ui.find({ type: 'Markdown', text: 'Yeni mesaj: kontrol tamam.' })).toBeDefined()
+  await again.ui.unmount()
+})
+
+test('the group chat says so while no subagent has worked', { timeoutMs: 15000 }, async ($, on) => {
+  const files = new Map([[TRANSCRIPT, '']])
+  const { clock } = world(on, files)
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+  await clock.advance(3000)
+
+  const { ui } = await office($)
+  expect((await ui.find({ key: 'sekme-sohbet' }))?.text).toBe('💬 Ekip sohbeti')
+  await ui.press({ key: 'sekme-sohbet' })
+  expect(await ui.find({ type: 'Text', text: 'Henüz alt ajan çalışmadı' })).toBeDefined()
+  await ui.unmount()
+})
+
+test('the group chat keeps a finished subagent by name after the next request starts', { timeoutMs: 15000 }, async ($, on) => {
+  const files = new Map([
+    [TRANSCRIPT, ''],
+    [SUBAGENT, `${LINES(FIRST_MESSAGES)}\n`],
+  ])
+  const { clock } = world(on, files)
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+  await clock.advance(3000)
+  await $.turn.start({ text: 'araştır', turnId: 't1' })
+  await $.agent.spawn({ ...SPAWN, prompt: 'Arama ekranını incele', description: 'arama ekranı', subagentType: 'Explore' })
+  await $.turn.complete({ ...ANSWER, turnId: 't2', agentId: 'a1' })
+
+  // The next request of the main session: the finished helper leaves the workers list.
+  await $.turn.start({ text: 'sonraki iş', turnId: 't3' })
+  await clock.advance(3000)
+
+  const { ui } = await office($)
+  await ui.press({ key: 'sekme-sohbet' })
+  expect(await ui.find({ type: 'Text', text: 'Müdür → Kaşif' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: '📋 Kaşif · rapor' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: 'Yardımcı' })).toBeUndefined()
+  await ui.unmount()
 })

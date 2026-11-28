@@ -118,6 +118,14 @@ export type SharedJob = Job & {
 // page of its output, the newest 0; how far a stop has been confirmed.
 export type JobView = { key: string | null; page: number; confirm: 0 | 1 | 2 }
 
+// The pane's tab: the office, or the group chat. `seen`: how many of the chat's timeline
+// entries the person has seen; `limit`: how many of the latest it shows.
+export type ChatView = { tab: 'office' | 'chat'; limit: number; seen: number }
+
+// A subagent the group chat has seen work, with the name, role and status it last had:
+// kept after the workers list drops it, so the chat's history keeps its names.
+export type ChatMember = { id: string; name: string; role: string; status: WorkerStatus }
+
 // One team in the drawing: this chat's or a peer's. `waitingMs` is how long the chat
 // has been waiting for its next task, null while anyone in it works.
 export type Team = {
@@ -146,6 +154,8 @@ declare module 'claude-code' {
       newer: Shaped<{ loaded: string; disk: string } | null>
       jobs: Shaped<Job[]>
       jobView: Shaped<JobView>
+      chatView: Shaped<ChatView>
+      chatCrew: Shaped<ChatMember[]>
     }
   }
 }
