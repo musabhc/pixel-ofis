@@ -14,7 +14,9 @@ export type Worker = {
   startedAt: number
 }
 
-export type LimitReading = { kind: string; percentUsed: number; resetsAt: string | null }
+// `at` is the epoch ms when an API response reported the reading. Missing or 0 means the
+// age is unknown (e.g. a reading from the session's start, which may be an old response).
+export type LimitReading = { kind: string; percentUsed: number; resetsAt: string | null; at?: number }
 
 export type Usage = {
   contextPercent: number | null

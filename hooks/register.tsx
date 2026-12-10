@@ -244,12 +244,18 @@ const baseName = (path: string): string => path.replace(/[\\/]+$/, '').split(/[\
 
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error))
 
-function toUsage(context: SessionContextUsage, rateLimits: SessionRateLimit[], cost: SessionCost | undefined): Usage {
+// `at` is when the response reported these limits (epoch ms); 0 when that age is unknown.
+function toUsage(context: SessionContextUsage, rateLimits: SessionRateLimit[], cost: SessionCost | undefined, at: number): Usage {
   return {
     contextPercent: context.percent ?? null,
     contextTokens: context.tokens ?? null,
     contextWindow: context.window,
-    limits: rateLimits.map(limit => ({ kind: limit.kind, percentUsed: limit.percentUsed, resetsAt: limit.resetsAt ?? null })),
+    limits: rateLimits.map(limit => ({
+      kind: limit.kind,
+      percentUsed: limit.percentUsed,
+      resetsAt: limit.resetsAt ?? null,
+      ...(at > 0 ? { at } : {}),
+    })),
     usd: cost?.usd ?? null,
   }
 }
@@ -1249,7 +1255,8 @@ export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({ name: 'ofis', description: 'Piksel Ofis panelini aç' })
     const now = await $.session.usage()
-    const started = toUsage(now.context, now.rateLimits, now.cost)
+    // The start reading may come from an old response: its age is unknown.
+    const started = toUsage(now.context, now.rateLimits, now.cost, 0)
     await update($, usage, () => started)
     // Shared with the other chats on the first tick, once the live folder is known.
     await update($, sharedLimits, known => mergeLimits(known, started.limits))
@@ -1354,7 +1361,7 @@ export const register: Register = on => {
   })
 
   on('session.measure', async ($, e, next) => {
-    const measured = toUsage(e.context, e.rateLimits, e.cost)
+    const measured = toUsage(e.context, e.rateLimits, e.cost, await $.clock.now())
     await update($, usage, () => measured)
     await shareLimits($, measured.limits).catch((error: unknown) => $.ui.log(`Limitler paylaşılamadı: ${errorText(error)}`))
 

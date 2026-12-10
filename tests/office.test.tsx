@@ -540,6 +540,45 @@ test('a new window wins over a fuller old one, and a window past its reset shows
   await after.ui.unmount()
 })
 
+test("a usage reset mid-window: a fresher lower reading replaces an older higher one", async ($, on) => {
+  // An untimed legacy reading of the same window, as written before readings carried a time.
+  const files = new Map([[LIMITS, JSON.stringify({ readings: [{ kind: 'seven_day', percentUsed: 97, resetsAt: FIVE_RESET }] })]])
+  world(on, files, { limits: [] })
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+
+  // The response reports 12 of the same window: it is newer than the untimed 97, so it wins.
+  await $.session.measure({
+    context: USAGE.context,
+    rateLimits: [{ kind: 'seven_day', percentUsed: 12, resetsAt: FIVE_RESET }],
+    cost: USAGE.cost,
+    changed: ['rateLimits'],
+  })
+  expect(readings(files).find(one => one.kind === 'seven_day')?.percentUsed).toBe(12)
+  const shown = await office($)
+  expect(shown.alt).toContain('7 GÜN %12')
+  await shown.ui.unmount()
+})
+
+test("a usage reset mid-window: a fresher lower reading replaces a timed higher one", async ($, on) => {
+  // A timed reading of the same window, written by an earlier response half an hour ago.
+  const timed = { kind: 'seven_day', percentUsed: 80, resetsAt: FIVE_RESET, at: NOW - 30 * MINUTE }
+  const files = new Map([[LIMITS, JSON.stringify({ readings: [timed] })]])
+  world(on, files, { limits: [] })
+  await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
+
+  // This response is newer than the file's reading: its lower 5 is the truth.
+  await $.session.measure({
+    context: USAGE.context,
+    rateLimits: [{ kind: 'seven_day', percentUsed: 5, resetsAt: FIVE_RESET }],
+    cost: USAGE.cost,
+    changed: ['rateLimits'],
+  })
+  expect(readings(files).find(one => one.kind === 'seven_day')?.percentUsed).toBe(5)
+  const shown = await office($)
+  expect(shown.alt).toContain('7 GÜN %5')
+  await shown.ui.unmount()
+})
+
 test('the HUD shows the cache hit, and how warm the cache is', async ($, on) => {
   const { clock } = world(on)
   await $.session.start({ cwd: '/', surface: 'vscode', isInteractive: true })
