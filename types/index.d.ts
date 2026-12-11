@@ -45,6 +45,7 @@ export type Peer = BoardInfo & {
   workers: Worker[]
   activeAt?: number
   jobs?: Job[]
+  repo?: RepoInfo
 }
 
 // The live folder as this session sees it: the slot it writes, the chats it reads.
@@ -141,6 +142,43 @@ export type Team = {
   waitingMs: number | null
 }
 
+// The checkout a chat works in, when it is the watched project's: its top folder and
+// branch, as the chat last read them. Other chats are told of a merge by it.
+export type RepoInfo = { top: string; branch: string }
+
+// A pytest run waits for its turn so only one runs on the machine at a time.
+export type TicketKind = 'full' | 'layout' | 'other'
+
+export type TicketState = 'waiting' | 'granted' | 'running'
+
+// One chat's place in the queue. `requester`: `main`, or the id of the subagent that
+// asked; `jobId`: the background task the run moved into.
+export type Ticket = {
+  id: string
+  kind: TicketKind
+  command: string
+  worktree: string
+  requester: string
+  state: TicketState
+  createdAt: number
+  grantedAt?: number
+  startedAt?: number
+  jobId?: string
+}
+
+// A ticket as every chat lists it: with the chat it belongs to.
+export type QueueEntry = Ticket & { sessionId: string; label: string; chat: string }
+
+// A pytest process that no ticket stands behind.
+export type ProcessHit = { pid: number; name: string; command: string }
+
+// A pull request that moved the main branch.
+export type MergeEvent = { sha: string; number: number; title: string; head: string; mergedAt: number; at: number }
+
+// What the pane shows of the queue: the tickets of every chat, the pytest processes
+// outside it, and the merges of the last hours.
+export type QueueBoard = { entries: QueueEntry[]; outsiders: ProcessHit[]; news: MergeEvent[] }
+
 declare module 'claude-code' {
   interface PluginState {
     'pixel-ofis': {
@@ -158,6 +196,8 @@ declare module 'claude-code' {
       jobView: Shaped<JobView>
       chatView: Shaped<ChatView>
       chatCrew: Shaped<ChatMember[]>
+      queueTickets: Shaped<Ticket[]>
+      queueBoard: Shaped<QueueBoard>
     }
   }
 }

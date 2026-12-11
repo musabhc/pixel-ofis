@@ -453,7 +453,26 @@ test('the model reads the board when it first changes a file, again only when it
   expect(third).toContain('src/c.py, src/a.py')
   expect(third).not.toContain('mcp__pixel-ofis__ofis_mesaj')
 
+  // The other chat only changing its status or task is no change of the board.
+  const sameFiles = [{ path: 'C:\\work\\demo-app\\src\\c.py', at: NOW, tool: 'Write' }, { path: SRC, at: NOW - 60000, tool: 'Edit' }]
+  const busy = { ...JSON.parse(OTHER(sameFiles, NOW)), task: 'başka iş', tasks: ['başka iş'], workers: [chief('başka iş', 'Bash')], activeAt: NOW }
+  files.set(norm(`${LIVE}/slot-0.json`), JSON.stringify(busy))
+  await clock.advance(3000)
+  expect((await $.tool.call(edit(OWN))).context ?? []).toEqual([])
+
+  // It gaining a file is a change.
+  const more = [{ path: 'C:\\work\\demo-app\\src\\e.py', at: NOW, tool: 'Write' }, ...sameFiles]
+  files.set(norm(`${LIVE}/slot-0.json`), JSON.stringify({ ...busy, files: more }))
+  await clock.advance(3000)
+  expect(((await $.tool.call(edit(OWN))).context ?? []).join('\n')).toContain('src/e.py')
+
+  // A new chat appearing is a change.
+  files.set(norm(`${LIVE}/slot-1.json`), JSON.stringify({ ...busy, sessionId: 'third', name: 'Rapor', files: more.slice(0, 1) }))
+  await clock.advance(3000)
+  expect(((await $.tool.call(edit(OWN))).context ?? []).join('\n')).toContain('"Rapor"')
+
   // A subagent's edit tells the main conversation nothing.
+  files.delete(norm(`${LIVE}/slot-1.json`))
   files.set(norm(`${LIVE}/slot-0.json`), OTHER([{ path: 'C:\\work\\demo-app\\src\\d.py', at: NOW, tool: 'Write' }]))
   await clock.advance(3000)
   expect((await $.tool.call({ ...edit(OWN), agentId: 'a1' })).context ?? []).toEqual([])

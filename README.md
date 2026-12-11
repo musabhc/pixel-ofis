@@ -34,6 +34,35 @@ kullandıkları araca göre ofisteki istasyonlara yürür: kitaplık (okuma/aram
   yaptığı araç çağrılarının özeti sırayla görünür. Her ajanın balonu kendi renginde olur.
 - **Göstergeler:** 5 saatlik ve 7 günlük kullanım limiti, bağlam doluluğu, prompt önbelleği
   (kafedeki kahve önbellek sıcakken tüter, soğuyunca söner), maliyet.
+- **Pytest kuyruğu (varsayılan kapalı):** makinedeki sohbetler aynı anda tek pytest koşar.
+  Sırası gelmeyen koşu çalıştırılmaz; Claude'a sıradaki yeri söylenir, sıra gelince Piksel
+  Ofis ilgili sohbeti (ya da alt ajanı) uyandırır. Arka plana geçen koşular da kuyruğu tutar;
+  kuyruk dışında çalışan pytest süreci varsa sıra verilmez. Kuyruk panelde "Pytest kuyruğu"
+  bölümünde görünür.
+- **Merge haberi (varsayılan kapalı):** `main` ilerleyince (bir PR birleşince) başka dalda
+  çalışan sohbetlere dallarını güncellemeleri haber verilir; panel son iki saatteki merge'leri
+  listeler. `main` en çok 3 dakikada bir, tek sohbet tarafından yoklanır.
+
+İkisi de `~/.claude/pixel-ofis-project.json` dosyasını siz yazana kadar kapalıdır:
+
+```json
+{
+  "marker": "pyproject.toml",
+  "repo": "sahip/ad",
+  "mainBranch": "main",
+  "newsSteps": ["Sürümü yeniden hesapla.", "PR'dan önce testleri yeniden koş."]
+}
+```
+
+- `marker` (zorunlu): git kök klasöründe bulunması gereken dosya; yoksa o klasör proje sayılmaz.
+- `repo`: merge haberi için `gh pr list --repo` ile okunan GitHub deposu; yoksa yalnız kuyruk çalışır.
+- `mainBranch`: varsayılan `main`.
+- `newsSteps`: merge haberine, "dalını güncelle" adımından sonra eklenecek projeye özgü
+  adımlar (en çok 8); yoksa genel adımlar (sürüm dosyası, testleri yeniden koşma) söylenir.
+
+Dosya yoksa ya da bozuksa iki özellik de kapalı kalır ve log'a bir kez yazılır; dosya
+değişince yaklaşık bir dakika içinde uygulanır. Merge haberi için `git` ve `gh` kurulu ve
+oturum açmış olmalıdır.
 
 ## Token tasarrufu
 

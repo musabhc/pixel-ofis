@@ -85,6 +85,20 @@ export function statusWord(status: WorkerStatus | undefined): string {
   return status ? STATUS_WORDS[status] : 'boşta'
 }
 
+// What decides whether the board changed for the model: who the other chats are and
+// which files they changed. Status words, the current task and ages are left out, so
+// they never make the same board read as new.
+export function boardSignature(selfLabel: string, peers: Peer[], history: Chronicle[], now: number): string {
+  const files = (list: FileChange[]): string => list.map(file => pathKey(file.path)).sort().join(',')
+  const parts = peers.map(peer => `${peer.slot}|${peer.sessionId}|${titleOf(peer)}|${files(peer.files)}`)
+  for (const past of history) {
+    if (past.files.length === 0 || now - past.updatedAt > CONFLICT_WINDOW_MS) continue
+    parts.push(`past|${past.sessionId}|${titleOf(past)}|${files(past.files)}`)
+  }
+
+  return `${selfLabel}\n${parts.join('\n')}`
+}
+
 // The note the model reads when it first changes a file while other chats share the
 // machine: who they are and what they touched, so nobody has to ask, list or re-read
 // to know. `withHowTo` adds how to reach them, said once per conversation.

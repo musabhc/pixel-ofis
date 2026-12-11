@@ -1,11 +1,36 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, SessionContextUsage, SessionCost, SessionRateLimit, Timer } from 'claude-code'
 
-import type { BoardInfo, ChatMember, ChatView, Chronicle, Finding, Job, JobKind, JobStatus, JobView, LimitReading, Live, Peer, SharedJob, Station, Team, Usage, Worker } from '../types'
+import type {
+  BoardInfo,
+  ChatMember,
+  ChatView,
+  Chronicle,
+  Finding,
+  Job,
+  JobKind,
+  JobStatus,
+  JobView,
+  LimitReading,
+  Live,
+  MergeEvent,
+  Peer,
+  ProcessHit,
+  QueueBoard,
+  QueueEntry,
+  RepoInfo,
+  SharedJob,
+  Station,
+  Team,
+  Ticket,
+  Usage,
+  Worker,
+} from '../types'
 import { feedChat, newFeed, timeline, toolsLine } from './chat'
 import type { ChatFeed } from './chat'
 import {
   boardNote,
+  boardSignature,
   clipDiff,
   COMPACT_MARK,
   compactInstructions,
@@ -46,6 +71,49 @@ import {
   withJob,
 } from './jobs'
 import { currentLimits, limitsText, mergeLimits, parseLimits } from './limits'
+import {
+  agoText,
+  EMPTY_MERGES,
+  isPrMerge,
+  MERGE_POLL_MS,
+  MERGE_SHOWN_MS,
+  mergesText,
+  needsNews,
+  parseMerges,
+  parsePrList,
+  parseRemoteSha,
+  pickMerged,
+  recentEvents,
+  toEvent,
+  withEvent,
+} from './merges'
+import type { MergesFile } from './merges'
+import { CONFIG_FILE, mergeListArgv, mergeNewsText, NEWS_MARK, parseProjectConfig, type ProjectConfig } from './project'
+import {
+  backgroundIdOf,
+  changeTicket,
+  denyText,
+  detectPytest,
+  entryLine,
+  GRANT_MS,
+  judge,
+  newTicketId,
+  orderedEntries,
+  outsidersText,
+  parseProcessHits,
+  parseQueueFile,
+  PROCESS_CHECK_ARGV,
+  PROCESS_CHECK_MS,
+  QUEUE_MARK,
+  queueFileText,
+  resolveDir,
+  RUN_LIMIT_MS,
+  setState,
+  statusText,
+  turnText,
+  withoutTicket,
+} from './queue'
+import type { PytestCall, QueueFile } from './queue'
 import { LEAVE_AFTER_MS, officeAlt, officeSvg } from './scene'
 import type { CacheGauge } from './scene'
 import { EMPTY_TOKENS, fromUsage, hitPercent, learnTtl, warmth, warmthText, withTurn } from './tokens'
@@ -91,6 +159,10 @@ const CHAT_START: ChatView = { tab: 'office', limit: CHAT_PAGE, seen: 0 }
 const chatView = atom({ plugin: 'pixel-ofis', key: 'chatView' } as const, CHAT_START, { shape: 'chat-view-1' })
 // The subagents the group chat has seen work: kept when the workers list drops them.
 const chatCrew = atom({ plugin: 'pixel-ofis', key: 'chatCrew' } as const, [] as ChatMember[], { shape: 'chat-crew-1' })
+// This chat's place in the pytest queue, and the queue as every chat's files tell it.
+const queueTickets = atom({ plugin: 'pixel-ofis', key: 'queueTickets' } as const, [] as Ticket[], { shape: 'queue-tickets-1' })
+const EMPTY_QUEUE: QueueBoard = { entries: [], outsiders: [], news: [] }
+const queueBoard = atom({ plugin: 'pixel-ofis', key: 'queueBoard' } as const, EMPTY_QUEUE, { shape: 'queue-board-1' })
 
 // Kept across sessions in the plugin's store.
 const STORE_TTL = 'cacheTtlMs'
@@ -142,6 +214,7 @@ type Snapshot = BoardInfo & {
   workers: Worker[]
   activeAt?: number
   jobs?: Job[]
+  repo?: RepoInfo
   updatedAt: number
   ended?: true
 }
@@ -451,6 +524,7 @@ async function writeSlot($: EngineInterface, slot: number, now: number, ended: b
     workers: team,
     activeAt: await read($, activeAt),
     jobs: await read($, jobs),
+    ...(repo ? { repo } : {}),
     ...info,
     ...(ended ? { ended: true as const } : {}),
   }
@@ -468,6 +542,8 @@ async function tick($: EngineInterface): Promise<void> {
   // After a /clear the process goes on under another id: it then claims afresh.
   const sessionId = await $.session.id()
   if (sessionId !== link.sessionId) {
+    // The queue file of the conversation that ended goes quiet; tickets do not follow the new one.
+    await leaveQueue($, now).catch(() => undefined)
     link.sessionId = sessionId
     link.lastText = ''
     link.transcript = null
@@ -495,15 +571,35 @@ async function tick($: EngineInterface): Promise<void> {
       link.lastText = ''
     }
   }
+  if (link.ticks % REPO_EVERY === 0) {
+    await loadConfig($).catch((error: unknown) => logOnce($, 'config', `Proje ayarı okunamadı: ${errorText(error)}`))
+    await refreshRepo($).catch((error: unknown) => logOnce($, 'repo', `Çalışılan dal okunamadı: ${errorText(error)}`))
+  }
   if (slot !== null) await writeSlot($, slot, now, false)
   // What the other chats' responses said of the account's limits meanwhile.
   if (link.ticks % LIMITS_EVERY === 0) await shareLimits($)
+  // The queue first (it holds a chat's turn), then the remote's news.
+  // Off without a project file, except to let go of tickets a removed file left behind.
+  if (config || (await read($, queueTickets)).length > 0) await tendQueue($, now).catch((error: unknown) => logOnce($, 'queue', `Pytest kuyruğu işlenemedi: ${errorText(error)}`))
+  await tendMerges($, now).catch((error: unknown) => logOnce($, 'merges', `Merge haberi alınamadı: ${errorText(error)}`))
 
   const peers: Peer[] = []
   snaps.forEach((snap, index) => {
     if (index === slot || !isFresh(snap, now) || snap.sessionId === link?.sessionId) return
     const { sessionId, project, task, workers: crew, name, purpose, tasks, files } = snap
-    const peer: Peer = { sessionId, slot: index, project, task, workers: crew, name, purpose, tasks, files, jobs: parseJobs(snap.jobs) }
+    const peer: Peer = {
+      sessionId,
+      slot: index,
+      project,
+      task,
+      workers: crew,
+      name,
+      purpose,
+      tasks,
+      files,
+      jobs: parseJobs(snap.jobs),
+      ...(validRepo(snap.repo) ? { repo: { top: snap.repo.top, branch: snap.repo.branch } } : {}),
+    }
     peers.push(typeof snap.activeAt === 'number' ? { ...peer, activeAt: snap.activeAt } : peer)
   })
   const next: Live = { slot, peers }
@@ -544,6 +640,422 @@ function startLive($: EngineInterface): void {
   }
   timer = $.clock.every(TICK_MS, run)
   run()
+}
+
+// ---- The pytest queue and the main branch's merges ---------------------------------------
+
+const queueDir = (dir: string): string => `${dir}/queue`
+const queuePath = (dir: string, sessionId: string): string => `${queueDir(dir)}/${sessionId}.json`
+const mergesPath = (dir: string): string => `${dir}/merges.json`
+// The checkout's folder and branch are looked up every this many ticks (a minute).
+const REPO_EVERY = 20
+const PROJECT_CACHE_MS = 30 * 1000
+// The most queue files one tick reads: the newest ones, the older chats are gone.
+const QUEUE_FILES_READ = 24
+// The process list shown in the pane is this fresh at most.
+const OUTSIDERS_SHOWN_MS = 20 * 1000
+
+// What the person wrote in the project file; null keeps the queue and the merge news off.
+let config: ProjectConfig | null = null
+// The checkout this chat works in, when it is the watched project's.
+let repo: RepoInfo | null = null
+let ticketSeq = 0
+// Tickets whose run this chat's hook is waiting on: a running ticket nobody awaits is dead.
+const inflight = new Set<string>()
+// Tickets whose own call is deciding right now: the tick leaves them be, or it would grant
+// a ticket the call is about to run (or refuse) itself and wake the model for nothing.
+const deciding = new Set<string>()
+// When a ticket's background task id was attached: a task the job list does not know yet
+// is given this long to appear, whichever hook the engine runs first.
+const attachedAt = new Map<string, number>()
+let processSeen: { at: number; hits: ProcessHit[] | null } | null = null
+const projectTops = new Map<string, { at: number; top: string | null }>()
+// When this chat asked to poll the remote, until the next tick confirms it holds the right.
+let mergeClaim: number | null = null
+let newsNow: MergeEvent[] = []
+let lastStatus: string | undefined
+// Nothing was ever written to this chat's queue file, or the last write was empty.
+let queueQuiet = true
+let queueBusy = false
+let mergeBusy = false
+const logged = new Set<string>()
+
+function resetQueueState(): void {
+  config = null
+  repo = null
+  ticketSeq = 0
+  inflight.clear()
+  deciding.clear()
+  attachedAt.clear()
+  processSeen = null
+  projectTops.clear()
+  mergeClaim = null
+  newsNow = []
+  lastStatus = undefined
+  queueQuiet = true
+  queueBusy = false
+  mergeBusy = false
+  logged.clear()
+}
+
+// A line for the log the first time a kind of failure happens, not on every tick.
+function logOnce($: EngineInterface, key: string, text: string): void {
+  if (logged.has(key)) return
+  logged.add(key)
+  $.ui.log(text)
+}
+
+// What git printed, or null when it failed.
+async function git($: EngineInterface, args: string[]): Promise<string | null> {
+  const ran = await $.process.run(['git', ...args], { timeoutMs: 8000 }).catch(() => null)
+
+  return ran && ran.exitCode === 0 ? ran.stdout.trim() : null
+}
+
+// The top folder of the checkout `hint` (a folder a command named, null: the session's)
+// lies in, when that checkout is the watched project's.
+async function projectTop($: EngineInterface, hint: string | null, now: number): Promise<string | null> {
+  if (!config) return null
+  const cwd = await $.session.cwd()
+  const dir = hint ? resolveDir(hint, cwd) : cwd
+  const held = projectTops.get(dir)
+  if (held && now - held.at < PROJECT_CACHE_MS) return held.top
+  const top = (await git($, ['-C', dir, 'rev-parse', '--show-toplevel']))?.split(/\r?\n/)[0] ?? null
+  const marked = top && (await $.fs.exists(`${top}/${config.marker}`).catch(() => false)) ? top : null
+  projectTops.set(dir, { at: now, top: marked })
+
+  return marked
+}
+
+// The person's project file, read again when it changed: with none (or a broken one) the
+// queue and the merge news stay off. The missing and the broken file are told once each.
+async function loadConfig($: EngineInterface): Promise<void> {
+  const home = (await $.env.get('USERPROFILE')) ?? (await $.env.get('HOME'))
+  if (!home) return
+  const text = await $.fs.read(`${home}/.claude/${CONFIG_FILE}`).catch(() => null)
+  let next: ProjectConfig | null = null
+  if (typeof text !== 'string') logOnce($, 'config-missing', `Pytest kuyruğu ve merge haberi kapalı: ${CONFIG_FILE} yok.`)
+  else {
+    const parsed = parseProjectConfig(text)
+    if ('error' in parsed) logOnce($, 'config-broken', `Pytest kuyruğu ve merge haberi kapalı: ${CONFIG_FILE} okunamadı (${parsed.error}).`)
+    else next = parsed.config
+  }
+  if (JSON.stringify(next) === JSON.stringify(config)) return
+  config = next
+  projectTops.clear()
+  mergeClaim = null
+  if (!next) repo = null
+}
+
+async function refreshRepo($: EngineInterface): Promise<void> {
+  const top = config ? await projectTop($, null, await $.clock.now()) : null
+  if (!top) {
+    repo = null
+
+    return
+  }
+  repo = { top, branch: (await git($, ['-C', top, 'rev-parse', '--abbrev-ref', 'HEAD'])) ?? '' }
+}
+
+const validRepo = (value: unknown): value is RepoInfo =>
+  !!value && typeof value === 'object' && typeof (value as RepoInfo).top === 'string' && typeof (value as RepoInfo).branch === 'string'
+
+async function ownQueueFile($: EngineInterface, now: number): Promise<QueueFile> {
+  const { slot } = await read($, live)
+  const info = await read($, board)
+
+  return {
+    sessionId: link?.sessionId ?? '',
+    label: slot === null ? '' : `#${slot + 1}`,
+    chat: clip(info.name || info.purpose, 60),
+    updatedAt: now,
+    tickets: await read($, queueTickets),
+  }
+}
+
+// This chat's queue file, the tickets as they stand: a heartbeat while it has any.
+async function writeQueue($: EngineInterface, now: number, ended = false): Promise<void> {
+  if (!link) return
+  const file = await ownQueueFile($, now)
+  if (queueQuiet && file.tickets.length === 0) return
+  const body: QueueFile = ended ? { ...file, tickets: [], ended: true } : file
+  await $.fs.write(queuePath(link.dir, link.sessionId), queueFileText(body))
+  queueQuiet = body.tickets.length === 0
+}
+
+// Changes this chat's tickets, whatever else changes them meanwhile, and writes the file.
+async function mutateTickets($: EngineInterface, change: (list: Ticket[]) => Ticket[]): Promise<Ticket[]> {
+  const list = await update($, queueTickets, change)
+  await writeQueue($, await $.clock.now())
+
+  return list
+}
+
+async function readQueueFiles($: EngineInterface): Promise<QueueFile[]> {
+  if (!link) return []
+  const dir = queueDir(link.dir)
+  const own = `${link.sessionId}.json`
+  const names = (await $.fs.list(dir).catch(() => []))
+    .filter(entry => entry.kind === 'file' && entry.name.endsWith('.json') && entry.name !== own)
+    .sort((a, b) => b.mtimeMs - a.mtimeMs)
+    .slice(0, QUEUE_FILES_READ)
+  const found: QueueFile[] = []
+  for (const entry of names) {
+    const text = await $.fs.read(`${dir}/${entry.name}`).catch(() => '')
+    const file = typeof text === 'string' ? parseQueueFile(text) : null
+    if (file) found.push(file)
+  }
+
+  return found
+}
+
+// Every ticket of the chats still writing, this chat's from its own state, in turn order.
+async function queueEntries($: EngineInterface, now: number): Promise<QueueEntry[]> {
+  return orderedEntries([...(await readQueueFiles($)), await ownQueueFile($, now)], now)
+}
+
+// The python and pytest processes running outside the queue. A check that cannot run
+// counts as clean (once logged): the queue then guards the chats' own runs only.
+async function outsideProcesses($: EngineInterface, now: number): Promise<ProcessHit[]> {
+  if (processSeen && now - processSeen.at < PROCESS_CHECK_MS) return processSeen.hits ?? []
+  const ran = await $.process.run([...PROCESS_CHECK_ARGV], { timeoutMs: 15000 }).catch(() => null)
+  const hits = ran && ran.exitCode === 0 ? parseProcessHits(ran.stdout) : null
+  if (!hits) logOnce($, 'process-check', 'Pytest süreç denetimi yapılamadı; kuyruk yalnız sohbetlerin kendi biletlerine bakıyor.')
+  processSeen = { at: now, hits }
+
+  return hits ?? []
+}
+
+// Tells the chat (or the subagent) that asked that its turn has come.
+function wake($: EngineInterface, ticket: Ticket): void {
+  const text = turnText(ticket)
+  const failed = (error: unknown): void => $.ui.log(`Pytest sırası bildirilemedi: ${errorText(error)}`)
+  try {
+    if (ticket.requester === 'main') void $.prompt.submit({ text, wait: false }).catch(failed)
+    else {
+      void $.session
+        .send({ to: { agentId: ticket.requester }, text })
+        .then(sent => {
+          if (!sent.isDelivered) failed(sent.reason)
+        })
+        .catch(failed)
+    }
+  } catch (error) {
+    failed(error)
+  }
+}
+
+// What a Bash or PowerShell call that runs pytest does before it runs: the turn of its
+// ticket, or the refusal. null when the call is no queued run (another project's, say).
+async function takeTurn(
+  $: EngineInterface,
+  agentId: string | undefined,
+  call: PytestCall,
+  command: string,
+): Promise<{ id: string } | { deny: string } | null> {
+  if (!link) return null
+  const now = await $.clock.now()
+  const top = await projectTop($, call.dirHint, now)
+  if (!top) return null
+  const requester = agentId ?? 'main'
+  const shown = clip(command, 300)
+  // A ticket this call cannot see through is withdrawn, so a failed gate leaves nothing
+  // behind that holds the queue or wakes the model later; the run goes on without the queue.
+  const withdraw = async (id: string): Promise<void> => {
+    inflight.delete(id)
+    await update($, queueTickets, list => withoutTicket(list, id)).catch(() => undefined)
+  }
+  const startRun = async (id: string): Promise<{ id: string }> => {
+    inflight.add(id)
+    await mutateTickets($, list => changeTicket(list, id, ticket => ({ ...setState(ticket, 'running', now), command: shown, kind: call.kind })))
+
+    return { id }
+  }
+  const same = (ticket: Ticket, state: Ticket['state']): boolean => ticket.worktree === top && ticket.requester === requester && ticket.state === state
+  const granted = (await read($, queueTickets)).find(ticket => same(ticket, 'granted'))
+  if (granted) {
+    try {
+      return await startRun(granted.id)
+    } catch (error) {
+      await withdraw(granted.id)
+      throw error
+    }
+  }
+
+  const waiting = (await read($, queueTickets)).find(ticket => same(ticket, 'waiting'))
+  const id = waiting?.id ?? newTicketId(now, ticketSeq++)
+  deciding.add(id)
+  try {
+    await mutateTickets($, list =>
+      waiting
+        ? changeTicket(list, id, ticket => ({ ...ticket, command: shown, kind: call.kind }))
+        : [...list, { id, kind: call.kind, command: shown, worktree: top, requester, state: 'waiting', createdAt: now }],
+    )
+    const entries = await queueEntries($, now)
+    const verdict = judge(entries, { sessionId: link.sessionId, id }, now)
+    if (!verdict.canGrant) return { deny: denyText(verdict, now) }
+    const hits = await outsideProcesses($, now)
+    if (hits.length === 0) return await startRun(id)
+
+    return { deny: denyText(verdict, now, hits) }
+  } catch (error) {
+    await withdraw(id)
+    throw error
+  } finally {
+    deciding.delete(id)
+  }
+}
+
+// The run's end: its ticket goes, unless the run went on in the background, when the
+// ticket stays with the task's id until the job list says it ended.
+async function finishRun($: EngineInterface, id: string, jobId: string | null): Promise<void> {
+  try {
+    if (jobId) attachedAt.set(id, await $.clock.now())
+    await mutateTickets($, list => (jobId ? changeTicket(list, id, ticket => ({ ...ticket, jobId })) : withoutTicket(list, id)))
+  } finally {
+    inflight.delete(id)
+  }
+}
+
+// What a chat runs each tick for the queue: tickets whose run is over go, the first of
+// the waiting ones is granted when nothing runs, and the pane's view is kept up.
+async function tendQueue($: EngineInterface, now: number): Promise<void> {
+  if (!link || queueBusy) return
+  queueBusy = true
+  try {
+    const jobList = await read($, jobs)
+    const own = await read($, queueTickets)
+    const drop = new Set<string>()
+    let lapsed = false
+    for (const ticket of own) {
+      if (ticket.state === 'running') {
+        const since = ticket.startedAt ?? ticket.createdAt
+        const job = ticket.jobId ? jobList.find(one => one.id === ticket.jobId) : undefined
+        const over = ticket.jobId ? (job ? !isLive(job.status) : now - (attachedAt.get(ticket.id) ?? since) >= SETTLE_MS) : !inflight.has(ticket.id)
+        if (over || now - since >= RUN_LIMIT_MS) drop.add(ticket.id)
+      } else if (ticket.state === 'granted' && now - (ticket.grantedAt ?? ticket.createdAt) >= GRANT_MS) {
+        drop.add(ticket.id)
+        lapsed = true
+      }
+    }
+    for (const id of drop) attachedAt.delete(id)
+    if (drop.size > 0) await mutateTickets($, list => list.filter(ticket => !drop.has(ticket.id)))
+    if (lapsed) void $.ui.toast('Pytest sırası alınmadığı için geçti; komutu yeniden çalıştırınca yeniden sıraya girersin.')
+
+    let entries = await queueEntries($, now)
+    const head = entries.find(entry => entry.state === 'waiting')
+    if (head && head.sessionId === link.sessionId && !deciding.has(head.id) && judge(entries, head, now).canGrant && (await outsideProcesses($, now)).length === 0) {
+      const list = await mutateTickets($, held => changeTicket(held, head.id, ticket => (ticket.state === 'waiting' ? setState(ticket, 'granted', now) : ticket)))
+      const mine = list.find(ticket => ticket.id === head.id)
+      if (mine?.state === 'granted' && mine.grantedAt === now) wake($, mine)
+      entries = await queueEntries($, now)
+    } else await writeQueue($, now)
+
+    const first = entries.find(entry => entry.sessionId === link?.sessionId && entry.state === 'waiting')
+    const status = first ? statusText(judge(entries, first, now).position) : undefined
+    if (status !== lastStatus) {
+      lastStatus = status
+      $.ui.status(status)
+    }
+    const outsiders = processSeen && now - processSeen.at < OUTSIDERS_SHOWN_MS ? (processSeen.hits ?? []) : []
+    const next: QueueBoard = { entries, outsiders, news: newsNow }
+    if (JSON.stringify(next) !== JSON.stringify(await read($, queueBoard))) await update($, queueBoard, () => next)
+  } finally {
+    queueBusy = false
+  }
+}
+
+// The chats on another branch are told the main branch moved: only the chat that wrote
+// the merge down tells, so each merge is told once.
+async function announceMerge($: EngineInterface, event: MergeEvent): Promise<void> {
+  if (!config) return
+  const text = mergeNewsText(event, (await read($, queueBoard)).entries.length, config)
+  const main = config.mainBranch
+  const failed = (error: unknown): void => $.ui.log(`Merge haberi iletilemedi: ${errorText(error)}`)
+  for (const peer of (await read($, live)).peers) {
+    if (!peer.repo || !needsNews(peer.repo.branch, event, main)) continue
+    const sent = await $.session.send({ to: { sessionId: peer.sessionId }, text }).catch((error: unknown) => ({ isDelivered: false, reason: errorText(error) }))
+    if (!sent.isDelivered) failed(sent.reason)
+  }
+  if (repo && needsNews(repo.branch, event, main)) void $.prompt.submit({ text, wait: false }).catch(failed)
+}
+
+// Asks the remote what main is now and, when it moved, which pull request moved it.
+async function pollMain($: EngineInterface, file: MergesFile, now: number): Promise<MergesFile> {
+  if (!repo || !config?.repo) return file
+  const ran = await $.process.run(['git', '-C', repo.top, 'ls-remote', 'origin', `refs/heads/${config.mainBranch}`], { timeoutMs: 20000 }).catch(() => null)
+  const sha = ran && ran.exitCode === 0 ? parseRemoteSha(ran.stdout, config.mainBranch) : null
+  const checked = { ...file, checkedAt: now }
+  if (!sha) {
+    logOnce($, 'ls-remote', 'main dalının sürümü uzaktan okunamadı; merge haberi bekliyor.')
+
+    return checked
+  }
+  if (!file.mainSha) return { ...checked, mainSha: sha }
+  if (sha === file.mainSha) return checked
+  const listed = await $.process.run(mergeListArgv(config.repo), { timeoutMs: 20000 }).catch(() => null)
+  if (!listed || listed.exitCode !== 0) {
+    logOnce($, 'gh-pr-list', 'Birleşen PR listesi okunamadı; merge haberi bekliyor.')
+
+    return checked
+  }
+  const pr = pickMerged(parsePrList(listed.stdout), sha)
+  // Main moved without a pull request: nothing to tell.
+  if (!pr) return { ...checked, mainSha: sha }
+  const event = toEvent(pr, sha, now)
+  await announceMerge($, event).catch((error: unknown) => $.ui.log(`Merge haberi iletilemedi: ${errorText(error)}`))
+
+  return withEvent({ ...checked, mainSha: sha }, event, now)
+}
+
+// The shared merge file, once a tick for a chat in the project: it polls the remote when
+// the last poll is old. Two steps, so two chats do not both poll: write a claim, and poll
+// on the next tick only if the claim still stands.
+async function tendMerges($: EngineInterface, now: number): Promise<void> {
+  if (!link || mergeBusy) return
+  if (!repo || !config?.repo) {
+    newsNow = []
+
+    return
+  }
+  mergeBusy = true
+  try {
+    const path = mergesPath(link.dir)
+    const text = await $.fs.read(path).catch(() => '')
+    let file = parseMerges(typeof text === 'string' ? text : '')
+    if (mergeClaim !== null) {
+      const stands = file.checkedBy === link.sessionId && file.checkedAt === mergeClaim
+      mergeClaim = null
+      if (stands) {
+        file = await pollMain($, file, now)
+        await $.fs.write(path, mergesText({ ...file, checkedBy: link.sessionId }))
+      }
+    } else if (now - file.checkedAt >= MERGE_POLL_MS) {
+      mergeClaim = now
+      await $.fs.write(path, mergesText({ ...file, checkedAt: now, checkedBy: link.sessionId }))
+    }
+    newsNow = recentEvents(file, now)
+  } finally {
+    mergeBusy = false
+  }
+}
+
+// This chat merged a pull request: the next tick asks the remote at once.
+async function nudgeMerges($: EngineInterface): Promise<void> {
+  if (!link || !repo || !config?.repo) return
+  const text = await $.fs.read(mergesPath(link.dir)).catch(() => '')
+  await $.fs.write(mergesPath(link.dir), mergesText({ ...parseMerges(typeof text === 'string' ? text : ''), checkedAt: 0 }))
+}
+
+// The queue and the merge file say nothing of a chat that is gone.
+async function leaveQueue($: EngineInterface, now: number): Promise<void> {
+  await writeQueue($, now, true).catch(() => undefined)
+  await update($, queueTickets, () => [])
+  inflight.clear()
+  if (lastStatus !== undefined) {
+    lastStatus = undefined
+    $.ui.status(undefined)
+  }
 }
 
 // ---- Background jobs: this chat's, and every other chat's through its slot ----------
@@ -1146,10 +1658,13 @@ async function freshNote($: EngineInterface): Promise<string | null> {
   const now = await $.clock.now()
   const info = await read($, board)
   const past = await read($, history)
-  // Compared without the how-to line, which is said once and is no change of the board.
+  // Compared by who is there and which files they changed, not by status, task or age,
+  // and without the how-to line, which is said once.
   const bare = boardNote(label, info, held.peers, past, now, false)
-  if (!bare || bare === lastNote) return null
-  lastNote = bare
+  if (!bare) return null
+  const signature = boardSignature(label, held.peers, past, now)
+  if (signature === lastNote) return null
+  lastNote = signature
   const note = howToSaid ? bare : boardNote(label, info, held.peers, past, now, true)
   howToSaid = true
 
@@ -1253,6 +1768,7 @@ async function sendToChat($: EngineInterface, to: string, text: string): Promise
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
+    resetQueueState()
     await $.command.register({ name: 'ofis', description: 'Piksel Ofis panelini aç' })
     const now = await $.session.usage()
     // The start reading may come from an old response: its age is unknown.
@@ -1315,6 +1831,7 @@ export const register: Register = on => {
           const { name, purpose, tasks, files } = past
           await update($, board, info => (info.purpose ? info : { name, purpose, tasks, files }))
         }
+        await loadConfig($).catch((error: unknown) => logOnce($, 'config', `Proje ayarı okunamadı: ${errorText(error)}`))
         startLive($)
         await refreshTitle($).catch((error: unknown) => $.ui.log(`Sohbet başlığı okunamadı: ${errorText(error)}`))
       }
@@ -1330,6 +1847,7 @@ export const register: Register = on => {
     if (link && link.sessionId === e.sessionId) {
       await writeJournal($, true).catch(() => undefined)
       if (slot !== null) await writeSlot($, slot, await $.clock.now(), true).catch(() => undefined)
+      await leaveQueue($, await $.clock.now()).catch(() => undefined)
       link.lastText = ''
       link.lastJournal = ''
     }
@@ -1373,7 +1891,8 @@ export const register: Register = on => {
     if (e.agentId === undefined) {
       // A new request for the main session: the finished helpers go home. A turn a
       // background task's notification started keeps the task the chat was on.
-      const isNotice = e.text.trimStart().startsWith('<task-notification>')
+      // The queue's and the merge news' messages are no task either.
+      const isNotice = e.text.trimStart().startsWith('<task-notification>') || e.text.includes(QUEUE_MARK) || e.text.includes(NEWS_MARK)
       const current = (await read($, workers)).find(worker => worker.id === 'main')?.task ?? ''
       const task = isNotice ? current : clip(headline(e.text), 60)
       turnStartedAt = at
@@ -1423,6 +1942,37 @@ export const register: Register = on => {
     }
 
     return started
+  })
+
+  // The pytest queue: a run waits for its turn, so only one pytest runs on the machine.
+  // Registered before the bookkeeping hook below, so a refused run is no work of the chat's.
+  // A guard that fails lets the run through: a broken queue must not stop the person's tests.
+  on('tool.call', { tool: ['Bash', 'PowerShell'] }, async ($, e, next) => {
+    if (next.origin.plugin === $.plugin.name || !link) return next(e)
+    const command = typeof (e as { command?: unknown }).command === 'string' ? (e as { command: string }).command : ''
+    const call = config ? detectPytest(command) : null
+    const turn = call ? await takeTurn($, e.agentId, call, command) : null
+    if (turn && 'deny' in turn) return { deny: turn.deny }
+    let ran: Awaited<ReturnType<typeof next>>
+    try {
+      ran = await next(e)
+    } catch (error) {
+      if (turn) await finishRun($, turn.id, null).catch(() => undefined)
+      throw error
+    }
+    if (turn) {
+      const jobId = ran.deny === undefined && !ran.isError ? backgroundIdOf(ran.result) : null
+      await finishRun($, turn.id, jobId).catch((error: unknown) => $.ui.log(`Pytest bileti kapatılamadı: ${errorText(error)}`))
+    }
+    if (ran.deny === undefined && !ran.isError && isPrMerge(command)) {
+      await nudgeMerges($).catch((error: unknown) => $.ui.log(`Merge yoklaması istenemedi: ${errorText(error)}`))
+    }
+
+    return ran
+  }).catch(($, e, next) => {
+    $.ui.log(`Pytest kuyruğu çalışmadı, komut kuyruksuz koşuyor: ${next.error.message ?? next.error.kind}`)
+
+    return next(e)
   })
 
   on('tool.call', async ($, e, next) => {
@@ -1712,6 +2262,10 @@ export const register: Register = on => {
     const percent = meters?.contextPercent ?? 0
     const fresh = await read($, newer)
     const runningCount = shared.filter(job => isLive(job.status)).length
+    const queued = await read($, queueBoard)
+    const news = queued.news.filter(one => now - one.at < MERGE_SHOWN_MS)
+    const queueRunning = queued.entries.filter(entry => entry.state !== 'waiting').length
+    const selfId = link?.sessionId
 
     return (
       <Box flexDirection="column" gap={1}>
@@ -1732,6 +2286,31 @@ export const register: Register = on => {
             <Button key="sikistir" onPress={() => void compactNow($)}>
               Pano özetiyle sıkıştır (bağlam %{percent})
             </Button>
+          </Box>
+        )}
+        {(queued.entries.length > 0 || queued.outsiders.length > 0 || news.length > 0) && (
+          <Box flexDirection="column">
+            {(queued.entries.length > 0 || queued.outsiders.length > 0) && (
+              <Text bold wrap="wrap">
+                🧪 Pytest kuyruğu · {queueRunning > 0 ? `${queueRunning} çalışıyor` : 'çalışan yok'}, {queued.entries.length - queueRunning} sırada
+              </Text>
+            )}
+            {queued.entries.map(entry => (
+              <Text key={`kuyruk-${entry.sessionId}-${entry.id}`} dimColor={entry.state === 'waiting'} wrap="wrap">
+                {entry.state === 'running' ? '▶' : entry.state === 'granted' ? '●' : '⏳'} {entryLine(entry, now)}
+                {entry.sessionId === selfId ? ' · bu sohbet' : ''}
+              </Text>
+            ))}
+            {queued.outsiders.length > 0 && (
+              <Text color="warning" wrap="wrap">
+                ⚠ {outsidersText(queued.outsiders)}
+              </Text>
+            )}
+            {news.map(one => (
+              <Text key={`haber-${one.sha}`} dimColor wrap="wrap">
+                📣 main ilerledi: #{one.number} {clip(one.title, 60)} · {agoText(now - one.at)}
+              </Text>
+            ))}
           </Box>
         )}
         {shared.length > 0 && (
